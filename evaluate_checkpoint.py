@@ -42,6 +42,7 @@ def parse_args():
             0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40,
             0.45, 0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80,
         ],
+        help="Candidate thresholds for validation sweeps.",
     )
     parser.add_argument(
         "--boundary-tolerances", type=int, nargs="+", default=[1, 2, 3]
@@ -58,12 +59,20 @@ def parse_args():
             + ", ".join(PREDICTOR_NAMES)
         ),
     )
+    parser.add_argument(
+        "--ablation-sweep",
+        action="store_true",
+        help=(
+            "Also select a threshold for each condition by validation Dice "
+            "and report test metrics at the selected thresholds."
+        ),
+    )
     return parser, parser.parse_args()
 
 
 @torch.inference_mode()
-def score_ablation(model, loader, device, threshold, channel_positions=()):
-    """Score valid ice pixels with selected model inputs set to zero."""
+def ablation_predictions(model, loader, device, channel_positions):
+    """Return scores and labels on valid ice after zeroing selected inputs."""
     model.eval()
     all_scores = []
     all_targets = []
@@ -77,38 +86,80 @@ def score_ablation(model, loader, device, threshold, channel_positions=()):
         all_scores.append(probabilities[valid].numpy())
         all_targets.append((targets[valid] > 0.5).numpy())
 
-    scores = np.concatenate(all_scores)
-    targets = np.concatenate(all_targets)
+    return np.concatenate(all_scores), np.concatenate(all_targets)
+
+
+def metrics_at_threshold(scores, targets, threshold):
     predicted = scores >= threshold
-    metrics = segmentation_metrics(
-        np.count_nonzero(predicted & targets),
-        np.count_nonzero(predicted & ~targets),
-        np.count_nonzero(~predicted & targets),
+    true_positives = np.count_nonzero(predicted & targets)
+    return segmentation_metrics(
+        true_positives,
+        np.count_nonzero(predicted) - true_positives,
+        np.count_nonzero(targets) - true_positives,
     )
-    metrics["ap"] = auc_from_scores(targets, scores)["pr_auc"]
-    return metrics
 
 
-def report_ablations(model, loader, device, threshold, ablations):
-    baseline = score_ablation(model, loader, device, threshold)
+def select_ablation_threshold(model, loader, device, positions, thresholds):
+    scores, targets = ablation_predictions(model, loader, device, positions)
+    candidates = (
+        (threshold, metrics_at_threshold(scores, targets, threshold)["dice"])
+        for threshold in thresholds
+    )
+    return max(candidates, key=lambda candidate: candidate[1])
+
+
+def report_ablations(
+    model, test_loader, device, threshold, ablations, val_loader=None, thresholds=()
+):
+    fixed_results = []
+    tuned_results = []
+    for label, positions in [("Baseline", ()), *ablations]:
+        if val_loader is not None:
+            selected, validation_dice = select_ablation_threshold(
+                model, val_loader, device, positions, thresholds
+            )
+        scores, targets = ablation_predictions(model, test_loader, device, positions)
+        ap = auc_from_scores(targets, scores)["pr_auc"]
+        fixed_metrics = metrics_at_threshold(scores, targets, threshold)
+        fixed_results.append((label, ap, fixed_metrics))
+        if val_loader is not None:
+            metrics = metrics_at_threshold(scores, targets, selected)
+            tuned_results.append((label, selected, validation_dice, metrics))
+        del scores, targets
+
+    width = max(28, max(len(label) for label, _, _ in fixed_results))
+    _, baseline_ap, baseline_metrics = fixed_results[0]
     print(
-        f"Ablation results on {len(loader.dataset)} test patches "
+        f"Ablation results on {len(test_loader.dataset)} test patches "
         f"at threshold {threshold:g}"
     )
     print(
-        f"{'Zeroed inputs':<28} {'AP':>8} {'Dice':>8} {'Precision':>10} "
+        f"{'Zeroed inputs':<{width}} {'AP':>8} {'Dice':>8} {'Precision':>10} "
         f"{'Recall':>8} {'ΔAP':>8} {'ΔDice':>8}"
     )
-    for label, positions in [("Baseline", ()), *ablations]:
-        metrics = (
-            score_ablation(model, loader, device, threshold, positions)
-            if positions else baseline
-        )
+    for label, ap, metrics in fixed_results:
         print(
-            f"{label:<28} {metrics['ap']:8.4f} {metrics['dice']:8.4f} "
+            f"{label:<{width}} {ap:8.4f} {metrics['dice']:8.4f} "
             f"{metrics['precision']:10.4f} {metrics['recall']:8.4f} "
-            f"{metrics['ap'] - baseline['ap']:+8.4f} "
-            f"{metrics['dice'] - baseline['dice']:+8.4f}"
+            f"{ap - baseline_ap:+8.4f} "
+            f"{metrics['dice'] - baseline_metrics['dice']:+8.4f}"
+        )
+
+    if val_loader is None:
+        return
+    print(
+        f"\nThreshold sweep on {len(val_loader.dataset)} validation patches "
+        f"across {len(thresholds)} cutoffs ({min(thresholds):g}–{max(thresholds):g})"
+    )
+    print(
+        f"{'Zeroed inputs':<{width}} {'Cutoff':>8} {'Val Dice':>9} "
+        f"{'Test Dice':>10} {'Test Prec.':>10} {'Test Recall':>11}"
+    )
+    for label, selected, validation_dice, metrics in tuned_results:
+        print(
+            f"{label:<{width}} {selected:8.4g} {validation_dice:9.4f} "
+            f"{metrics['dice']:10.4f} {metrics['precision']:10.4f} "
+            f"{metrics['recall']:11.4f}"
         )
 
 
@@ -196,7 +247,7 @@ def main():
     ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
 
-    if ablations:
+    if ablations and not args.ablation_sweep:
         report_ablations(model, test_loader, device, exact_threshold, ablations)
         return
 
@@ -212,6 +263,13 @@ def main():
         input_channel_indices=input_channel_indices,
     )
     val_loader = DataLoader(val_dataset, shuffle=False, **loader_args)
+    if args.ablation_sweep:
+        report_ablations(
+            model, test_loader, device, exact_threshold, ablations,
+            val_loader=val_loader, thresholds=args.thresholds,
+        )
+        return
+
     test_metrics = run_epoch(
         model,
         test_loader,
