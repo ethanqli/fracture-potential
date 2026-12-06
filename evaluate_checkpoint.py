@@ -1,16 +1,19 @@
 import argparse
 
+import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from load_data import load_raw_data, normalize_predictors_with_stats
+from load_data import PREDICTOR_NAMES, load_raw_data, normalize_predictors_with_stats
 from model import UNet
 from spatial_split import make_spatial_splits
 from train import (
+    auc_from_scores,
     boundary_tolerant_threshold_metrics,
     make_dataset,
     pixel_auc_metrics,
     run_epoch,
+    segmentation_metrics,
 )
 from visualize_results import plot_auc_curves, visualize_test_region_maps
 
@@ -27,6 +30,11 @@ def parse_args():
     parser.add_argument("--evaluation-min-positive-pixels", type=int, default=8)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
+        "--threshold",
+        type=float,
+        help="Fixed threshold override. Defaults to the checkpoint threshold or 0.5.",
+    )
+    parser.add_argument(
         "--thresholds",
         type=float,
         nargs="+",
@@ -38,13 +46,78 @@ def parse_args():
     parser.add_argument(
         "--boundary-tolerances", type=int, nargs="+", default=[1, 2, 3]
     )
-    return parser.parse_args()
+    parser.add_argument(
+        "--ablate",
+        action="append",
+        nargs="+",
+        choices=PREDICTOR_NAMES,
+        metavar="CHANNEL",
+        help=(
+            "Run only ablation evaluation. Zero the named normalized inputs "
+            "together. Repeat this option for separate groups. Choices: "
+            + ", ".join(PREDICTOR_NAMES)
+        ),
+    )
+    return parser, parser.parse_args()
+
+
+@torch.inference_mode()
+def score_ablation(model, loader, device, threshold, channel_positions=()):
+    """Score valid ice pixels with selected model inputs set to zero."""
+    model.eval()
+    all_scores = []
+    all_targets = []
+    for inputs, targets, ice in loader:
+        inputs = inputs.to(device)
+        if channel_positions:
+            inputs = inputs.clone()
+            inputs[:, list(channel_positions)] = 0.0
+        valid = ice > 0
+        probabilities = torch.sigmoid(model(inputs)).cpu()
+        all_scores.append(probabilities[valid].numpy())
+        all_targets.append((targets[valid] > 0.5).numpy())
+
+    scores = np.concatenate(all_scores)
+    targets = np.concatenate(all_targets)
+    predicted = scores >= threshold
+    metrics = segmentation_metrics(
+        np.count_nonzero(predicted & targets),
+        np.count_nonzero(predicted & ~targets),
+        np.count_nonzero(~predicted & targets),
+    )
+    metrics["ap"] = auc_from_scores(targets, scores)["pr_auc"]
+    return metrics
+
+
+def report_ablations(model, loader, device, threshold, ablations):
+    baseline = score_ablation(model, loader, device, threshold)
+    print(
+        f"Ablation results on {len(loader.dataset)} test patches "
+        f"at threshold {threshold:g}"
+    )
+    print(
+        f"{'Zeroed inputs':<28} {'AP':>8} {'Dice':>8} {'Precision':>10} "
+        f"{'Recall':>8} {'ΔAP':>8} {'ΔDice':>8}"
+    )
+    for label, positions in [("Baseline", ()), *ablations]:
+        metrics = (
+            score_ablation(model, loader, device, threshold, positions)
+            if positions else baseline
+        )
+        print(
+            f"{label:<28} {metrics['ap']:8.4f} {metrics['dice']:8.4f} "
+            f"{metrics['precision']:10.4f} {metrics['recall']:8.4f} "
+            f"{metrics['ap'] - baseline['ap']:+8.4f} "
+            f"{metrics['dice'] - baseline['dice']:+8.4f}"
+        )
 
 
 def main():
-    args = parse_args()
+    parser, args = parse_args()
     if not args.thresholds or any(not 0 <= value <= 1 for value in args.thresholds):
         raise ValueError("Thresholds must be between 0 and 1")
+    if args.threshold is not None and not 0 <= args.threshold <= 1:
+        parser.error("--threshold must be between 0 and 1")
     if not args.boundary_tolerances or any(
         radius < 0 for radius in args.boundary_tolerances
     ):
@@ -62,11 +135,32 @@ def main():
     checkpoint = torch.load(
         args.checkpoint, map_location=device, weights_only=True
     )
+    exact_threshold = args.threshold
+    if exact_threshold is None:
+        exact_threshold = checkpoint.get("inference_threshold")
+    if exact_threshold is None:
+        exact_threshold = 0.5
+        print("Checkpoint has no saved inference threshold. Using 0.5.")
     patch_size = checkpoint["patch_size"]
     base_channels = checkpoint["base_channels"]
     input_channel_indices = tuple(
         checkpoint.get("input_channel_indices", range(checkpoint["input_channels"]))
     )
+    channel_positions = {
+        PREDICTOR_NAMES[index]: position
+        for position, index in enumerate(input_channel_indices)
+    }
+    ablations = []
+    for group in args.ablate or ():
+        missing = set(group).difference(channel_positions)
+        if missing:
+            parser.error(
+                f"Ablation inputs absent from checkpoint: {', '.join(sorted(missing))}. "
+                f"Available inputs: {', '.join(channel_positions)}."
+            )
+        group = tuple(dict.fromkeys(group))
+        positions = tuple(channel_positions[name] for name in group)
+        ablations.append(("+".join(group), positions))
 
     X_raw, y = load_raw_data()
     _, height, width = X_raw.shape
@@ -77,17 +171,6 @@ def main():
         X_raw, checkpoint["normalization_stats"], copy=False
     )
 
-    val_dataset = make_dataset(
-        X,
-        y,
-        val_region,
-        patch_size,
-        args.val_per_class,
-        args.val_per_class,
-        args.seed + 1,
-        min_positive_pixels=args.evaluation_min_positive_pixels,
-        input_channel_indices=input_channel_indices,
-    )
     test_dataset = make_dataset(
         X,
         y,
@@ -104,7 +187,6 @@ def main():
         "num_workers": args.num_workers,
         "pin_memory": device.type == "cuda",
     }
-    val_loader = DataLoader(val_dataset, shuffle=False, **loader_args)
     test_loader = DataLoader(test_dataset, shuffle=False, **loader_args)
 
     model = UNet(
@@ -114,7 +196,22 @@ def main():
     ).to(device)
     model.load_state_dict(checkpoint["model_state_dict"])
 
-    exact_threshold = checkpoint["inference_threshold"]
+    if ablations:
+        report_ablations(model, test_loader, device, exact_threshold, ablations)
+        return
+
+    val_dataset = make_dataset(
+        X,
+        y,
+        val_region,
+        patch_size,
+        args.val_per_class,
+        args.val_per_class,
+        args.seed + 1,
+        min_positive_pixels=args.evaluation_min_positive_pixels,
+        input_channel_indices=input_channel_indices,
+    )
+    val_loader = DataLoader(val_dataset, shuffle=False, **loader_args)
     test_metrics = run_epoch(
         model,
         test_loader,
