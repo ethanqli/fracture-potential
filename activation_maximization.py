@@ -11,6 +11,7 @@ from model import UNet
 from visualize_dec1 import load_checkpoint, make_test_dataset
 
 import matplotlib.pyplot as plt
+import matplotlib.patheffects as path_effects
 from matplotlib.patches import Rectangle
 
 
@@ -85,24 +86,51 @@ def maximize_surface(model, inputs, ice, surface_channel, roi, steps):
     return before, after, delta
 
 
-def save_maps(output, delta, logit_change, row, col, roi_size, title):
-    fig, axes = plt.subplots(1, 2, figsize=(9, 4), layout="constrained")
-    panels = (
-        (delta, "Surface edit (normalized units)"),
-        (logit_change, "Change in fracture logit"),
+def save_maps(output, surface, ice, delta, before, after, target_pixel, roi_size, title):
+    row, col = target_pixel
+    valid = ice.bool()
+    edited_surface = surface + delta
+    logit_change = after - before
+    surface_min = min(surface[valid].min().item(), edited_surface[valid].min().item())
+    surface_max = max(surface[valid].max().item(), edited_surface[valid].max().item())
+    if surface_min == surface_max:
+        surface_min -= 0.5
+        surface_max += 0.5
+    edit_limit = delta[valid].abs().max().item() or 1.0
+    logit_limit = logit_change[valid].abs().max().item() or 1.0
+
+    fig, axes = plt.subplots(
+        2, 3, figsize=(13, 8.5), sharex=True, sharey=True, layout="constrained"
     )
-    for ax, (values, label) in zip(axes, panels):
-        limit = values.abs().max().item() or 1.0
+    panels = (
+        (surface, "Original surface", "viridis", surface_min, surface_max),
+        (edited_surface, "Edited surface", "viridis", surface_min, surface_max),
+        (delta, "Surface edit", "RdBu_r", -edit_limit, edit_limit),
+        (before.sigmoid(), "Original fracture probability", "magma", 0.0, 1.0),
+        (after.sigmoid(), "Post-edit fracture probability", "magma", 0.0, 1.0),
+        (logit_change, "Change in fracture logit", "RdBu_r", -logit_limit, logit_limit),
+    )
+    images = []
+    for ax, (values, label, cmap, vmin, vmax) in zip(axes.flat, panels):
         image = ax.imshow(
-            values[0, 0].cpu().numpy(), cmap="RdBu_r", vmin=-limit, vmax=limit
+            values.masked_fill(~valid, float("nan")).cpu().numpy(),
+            cmap=cmap, vmin=vmin, vmax=vmax,
         )
-        ax.plot(col, row, "kx")
+        images.append(image)
+        marker, = ax.plot(col, row, "kx")
+        marker.set_path_effects([path_effects.withStroke(linewidth=3, foreground="white")])
         ax.add_patch(Rectangle(
             (col - roi_size / 2, row - roi_size / 2), roi_size, roi_size,
             fill=False, edgecolor="black", linewidth=0.8,
+            path_effects=[path_effects.withStroke(linewidth=2, foreground="white")],
         ))
         ax.set_title(label)
-        fig.colorbar(image, ax=ax, shrink=0.8)
+    fig.colorbar(images[1], ax=axes[0, :2], shrink=0.8, label="Normalized elevation")
+    fig.colorbar(images[2], ax=axes[0, 2], shrink=0.8, label="Normalized elevation change")
+    fig.colorbar(images[4], ax=axes[1, :2], shrink=0.8, label="Probability")
+    fig.colorbar(images[5], ax=axes[1, 2], shrink=0.8, label="Logit change")
+    fig.supxlabel("Column (pixels)")
+    fig.supylabel("Row (pixels)")
     fig.suptitle(title)
     output.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(output, dpi=180)
@@ -130,14 +158,16 @@ def main():
     index, patch, ice, row, col = select_patch(dataset, args.roi_size, args.sample_index)
     radius = args.roi_size // 2
     roi = (..., slice(row - radius, row + radius + 1), slice(col - radius, col + radius + 1))
+    surface_channel = input_names.index("surface")
     before, after, delta = maximize_surface(
         model, patch[None].to(device), ice[None].to(device),
-        input_names.index("surface"), roi, args.steps,
+        surface_channel, roi, args.steps,
     )
     start = before[roi].mean().item()
     end = after[roi].mean().item()
     save_maps(
-        args.output, delta, after - before, row, col, args.roi_size,
+        args.output, patch[surface_channel], ice[0], delta[0, 0].cpu(),
+        before[0, 0].cpu(), after[0, 0].cpu(), (row, col), args.roi_size,
         f"Patch {index} | {args.roi_size}×{args.roi_size} mean logit: {start:.3f} → {end:.3f}",
     )
 
